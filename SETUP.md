@@ -22,8 +22,8 @@ subscription). Do them in this order.
 4. Settings → **Variables and Secrets** → add:
    - `ANTHROPIC_API_KEY` → your key from step 1 → **secret**
    - `APP_SECRET` → any random string you make up → **secret**
-   - `VAPID_PRIVATE_KEY` → `43P7VY4Hu7ETJKAlta4P-2rwVWKee9V4uC35pLWsPX8` → **secret**
-   - `VAPID_PUBLIC_KEY` → `BGyUzAZvVbcTrXQ5EkNA6hkNoXo4eyjeNAMJv6cWKlNb68t-w_KoWstHArhI0j5ZShdKHk8m7aRQrb2HAHxR2CM`
+   - `VAPID_PRIVATE_KEY` → your VAPID private key → **secret** (never commit it)
+   - `VAPID_PUBLIC_KEY` → your VAPID public key (must match `VAPID_PUBLIC_KEY` in `index.html`)
    - `VAPID_SUBJECT` → `mailto:you@example.com` (put a real address you control — push services sometimes contact this if something's wrong)
    - `ALLOWED_ORIGIN` → leave out for now, add once you have your app's URL
 5. Settings → **Triggers → Cron Triggers → Add Cron Trigger** →
@@ -37,10 +37,8 @@ subscription). Do them in this order.
 6. Copy the Worker's URL from the top of its page — looks like
    `https://snowball-api.yourname.workers.dev`
 
-The `VAPID_PRIVATE_KEY`/`VAPID_PUBLIC_KEY` pair above was generated
-specifically for this build — you can use it as-is, it's not shared
-anywhere else. If you'd rather generate your own, any P-256 EC keypair
-works; the app just needs the matching public key (see step 4).
+Any P-256 EC keypair works for VAPID; the app just needs the matching
+public key (see step 4). Keep the private key only in the Worker's secrets.
 
 ## 4. Wire the app to the Worker
 1. Open `index.html` in a text editor
@@ -48,7 +46,7 @@ works; the app just needs the matching public key (see step 4).
    ```js
    const WORKER_URL = "https://REPLACE-ME.workers.dev";
    const APP_SECRET = "REPLACE-ME";
-   const VAPID_PUBLIC_KEY = "BGyUz...HxR2CM"; // already filled in
+   const VAPID_PUBLIC_KEY = "B..."; // your VAPID public key
    ```
 3. Replace `WORKER_URL` and `APP_SECRET` with your real values from step 3.
    Leave `VAPID_PUBLIC_KEY` as-is (it already matches the private key you
