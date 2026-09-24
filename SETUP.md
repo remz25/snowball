@@ -27,13 +27,12 @@ subscription). Do them in this order.
    - `VAPID_SUBJECT` → `mailto:you@example.com` (put a real address you control — push services sometimes contact this if something's wrong)
    - `ALLOWED_ORIGIN` → leave out for now, add once you have your app's URL
 5. Settings → **Triggers → Cron Triggers → Add Cron Trigger** →
-   `0 7 * * *`
+   `0 7,8,19,20 * * *`
 
-   That's 8:00 AM in UK summer time (BST, UTC+1) right now. **Cron runs in
-   UTC and does not auto-adjust for daylight saving** — when the clocks go
-   back in autumn, change this to `0 8 * * *` to keep it at 8:00 AM local,
-   and back to `0 7 * * *` in spring. It's a 30-second edit, just easy to
-   forget.
+   Cron runs in UTC, so this fires at both possible UTC hours for 8 AM and
+   8 PM UK time. `worker.js` checks the real London time and only sends at
+   08:00 (morning reminder) and 20:00 (optional evening check-in), so
+   daylight saving is handled automatically — no seasonal edits.
 6. Copy the Worker's URL from the top of its page — looks like
    `https://snowball-api.yourname.workers.dev`
 

@@ -482,6 +482,64 @@
   }
   #installBar .ib-install{ background:linear-gradient(135deg, var(--c-half), var(--c-week)); color:#fff; }
   #installBar .ib-close{ background:none; color:var(--text-dimmer); font-size:18px; padding:6px 8px; }
+
+  /* ---------- Today strip ---------- */
+  .today-strip{
+    background:var(--bg-panel);
+    border:1px solid color-mix(in srgb, var(--c-day) 40%, var(--border));
+    border-radius:14px;
+    padding:14px 14px 14px 16px;
+    margin-bottom:6px;
+    display:flex; align-items:center; gap:12px;
+    cursor:pointer;
+    animation:fadein .35s ease;
+  }
+  .today-strip .ts-text{ flex:1; min-width:0; }
+  .today-strip .ts-kicker{
+    font-family:'JetBrains Mono', monospace; font-size:10.5px; letter-spacing:.08em;
+    text-transform:uppercase; color:var(--c-day); margin-bottom:3px;
+  }
+  .today-strip .ts-title{ font-family:'Fraunces', serif; font-size:16px; line-height:1.3; }
+  .today-strip.done .ts-title{ color:var(--text-dimmer); text-decoration:line-through; }
+  .today-strip .ts-check{
+    width:30px;height:30px;border-radius:9px;border:1.5px solid var(--c-day);
+    display:flex;align-items:center;justify-content:center;flex-shrink:0;
+    font-size:15px;color:transparent;background:transparent;cursor:pointer;
+  }
+  .today-strip.done .ts-check{ background:var(--c-day); color:#fff; }
+  .today-strip .ts-go{
+    font-family:'Space Grotesk', sans-serif; font-weight:600; font-size:12.5px;
+    color:var(--c-day); white-space:nowrap; flex-shrink:0;
+  }
+  .behind-note{
+    font-size:12.5px; color:var(--text-dim); margin:0 0 18px 4px;
+  }
+  .behind-note button{ margin-left:4px; }
+  .strip-gap{ height:16px; }
+
+  /* ---------- Settings ---------- */
+  .settings-list{ display:flex; flex-direction:column; gap:10px; }
+  .set-row{
+    background:var(--bg-panel);
+    border:1px solid var(--border);
+    border-radius:12px;
+    padding:14px 16px;
+    display:flex; align-items:center; gap:12px;
+  }
+  .set-row .st-text{ flex:1; min-width:0; }
+  .set-row .st-title{ font-size:14.5px; color:var(--text); }
+  .set-row .st-sub{ font-size:12px; color:var(--text-dimmer); margin-top:3px; line-height:1.45; }
+  .switch{
+    width:44px;height:26px;border-radius:13px;flex-shrink:0;cursor:pointer;
+    background:var(--bg-panel-2);border:1px solid var(--border-strong);position:relative;transition:background .2s;
+  }
+  .switch::after{
+    content:"";position:absolute;top:2px;left:2px;width:20px;height:20px;border-radius:50%;
+    background:var(--text-dimmer);transition:transform .2s, background .2s;
+  }
+  .switch.on{ background:var(--c-day); border-color:var(--c-day); }
+  .switch.on::after{ transform:translateX(18px); background:#fff; }
+  button.danger{ border-color:color-mix(in srgb, var(--c-day) 55%, transparent); color:var(--c-day); }
 </style>
 </head>
 <body>
@@ -505,9 +563,16 @@
 
   let plan = null;
   let path = [];
+  let updatedAt = 0;
+  let settings = { evening:false };
   let theme = 'light';
   let pushSubscribed = false;
-  let ui = { loading:false, error:null, editing:false, draftTitle:'', draftDesc:'' };
+  let ui = { loading:false, error:null, editing:false, draftTitle:'', draftDesc:'', settings:false };
+  let sync = { status:'idle', lastAt:null, timer:null };
+
+  const MONTH_NAMES = ['January','February','March','April','May','June','July','August','September','October','November','December'];
+  function isoDate(d){ return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`; }
+  function todayIso(){ return isoDate(new Date()); }
 
   // ---------------- date scaffold ----------------
   function buildScaffold(yearGoal, ownerName){
@@ -540,6 +605,7 @@
               const dateObj = new Date(m.y, m.mIdx, d);
               days.push({
                 id: `${wid}-d${d}`,
+                date: isoDate(dateObj),
                 dateLabel: dateObj.toLocaleDateString('en-US',{weekday:'short', month:'short', day:'numeric'}),
                 title:null, description:null, done:false
               });
@@ -562,20 +628,121 @@
   // ---------------- storage ----------------
   // Real browser localStorage — this runs as a standalone deployed app now,
   // not inside a Claude artifact, so window.storage doesn't exist here.
+  function persistLocal(){
+    try{
+      localStorage.setItem('snowballPlan', JSON.stringify({plan, path, updatedAt}));
+      localStorage.setItem('snowballSettings', JSON.stringify(settings));
+    }catch(e){ console.error('save failed', e); }
+  }
   async function save(){
-    try{ localStorage.setItem('snowballPlan', JSON.stringify({plan, path})); }
-    catch(e){ console.error('save failed', e); }
+    updatedAt = Date.now();
+    persistLocal();
+    scheduleSync();
   }
   async function load(){
     try{
       const raw = localStorage.getItem('snowballPlan');
-      if(raw){ const parsed = JSON.parse(raw); plan = parsed.plan; path = parsed.path || []; }
+      if(raw){ const parsed = JSON.parse(raw); plan = parsed.plan; path = parsed.path || []; updatedAt = parsed.updatedAt || 0; }
+    }catch(e){}
+    try{
+      const s = localStorage.getItem('snowballSettings');
+      if(s){ settings = Object.assign({ evening:false }, JSON.parse(s)); }
     }catch(e){}
     try{
       const t = localStorage.getItem('snowballTheme');
       if(t){ theme = t; }
     }catch(e){}
+    try{ sync.lastAt = Number(localStorage.getItem('snowballSyncedAt')) || null; }catch(e){}
+    if(plan) migratePlan(plan);
     applyTheme();
+  }
+
+  // Plans made before dates were stored on each day: work the date out from
+  // the month label ("October 2026") and the day number in the id ("…-d14").
+  function migratePlan(p){
+    if(!p || !p.halves) return;
+    p.halves.forEach(h=> h.months.forEach(m=>{
+      const [name, yr] = (m.label||'').split(' ');
+      const mi = MONTH_NAMES.indexOf(name);
+      if(mi<0) return;
+      m.weeks.forEach(w=> w.days.forEach(d=>{
+        if(!d.date){ d.date = isoDate(new Date(Number(yr), mi, Number(d.id.split('-d').pop()))); }
+      }));
+    }));
+  }
+
+  // ---------------- cloud backup ----------------
+  // The whole plan (plus settings) is mirrored to the Worker's KV, so it
+  // survives clearing the browser / a new phone, and so the daily push can
+  // say what today's task actually is.
+  function scheduleSync(){
+    clearTimeout(sync.timer);
+    sync.timer = setTimeout(pushState, 1500);
+  }
+  async function pushState(){
+    if(!plan) return;
+    try{
+      const r = await fetch(WORKER_URL + '/state', {
+        method:'POST',
+        headers:{ 'Content-Type':'application/json', 'X-App-Secret': APP_SECRET },
+        body: JSON.stringify({ plan, settings, updatedAt })
+      });
+      if(!r.ok) throw new Error('HTTP ' + r.status);
+      sync.status = 'ok'; sync.lastAt = Date.now();
+      try{ localStorage.setItem('snowballSyncedAt', String(sync.lastAt)); }catch(e){}
+    }catch(e){
+      sync.status = 'error';
+    }
+    if(ui.settings) render();
+  }
+  async function reconcileWithCloud(){
+    try{
+      const r = await fetch(WORKER_URL + '/state', { headers:{ 'X-App-Secret': APP_SECRET } });
+      if(!r.ok) return false;
+      const cloud = await r.json();
+      if(cloud && cloud.plan && (!plan || (cloud.updatedAt||0) > (updatedAt||0))){
+        plan = cloud.plan; path = []; updatedAt = cloud.updatedAt || Date.now();
+        if(cloud.settings) settings = Object.assign({ evening:false }, cloud.settings);
+        migratePlan(plan);
+        persistLocal();
+        sync.status = 'ok'; sync.lastAt = Date.now();
+        return true;
+      }
+      if(plan && (!cloud || (cloud.updatedAt||0) < (updatedAt||0) || !cloud.updatedAt)) pushState();
+      else sync.status = 'ok';
+    }catch(e){}
+    return false;
+  }
+
+  function exportBackup(){
+    const data = { app:'snowball', version:1, exportedAt:new Date().toISOString(), plan, settings };
+    const blob = new Blob([JSON.stringify(data, null, 2)], { type:'application/json' });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = `snowball-backup-${todayIso()}.json`;
+    document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(()=>URL.revokeObjectURL(a.href), 2000);
+  }
+  function importBackup(){
+    const input = document.createElement('input');
+    input.type = 'file'; input.accept = 'application/json,.json';
+    input.addEventListener('change', async ()=>{
+      const file = input.files && input.files[0];
+      if(!file) return;
+      try{
+        const data = JSON.parse(await file.text());
+        if(!data || !data.plan || !Array.isArray(data.plan.halves)) throw new Error('not a Snowball backup');
+        if(plan && !confirm('Replace your current plan with the one in this backup?')) return;
+        plan = data.plan; path = [];
+        if(data.settings) settings = Object.assign({ evening:false }, data.settings);
+        migratePlan(plan);
+        ui.settings = false; ui.error = null;
+        await save(); render();
+      }catch(e){
+        alert("Couldn't read that file: " + e.message);
+      }
+    });
+    input.click();
   }
   function applyTheme(){
     document.body.classList.toggle('dark', theme==='dark');
@@ -590,7 +757,9 @@
   }
   async function resetAll(){
     try{ localStorage.removeItem('snowballPlan'); }catch(e){}
-    plan = null; path = []; ui = {loading:false, error:null, editing:false};
+    clearTimeout(sync.timer);
+    await fetch(WORKER_URL + '/state', { method:'DELETE', headers:{ 'X-App-Secret': APP_SECRET } }).catch(()=>{});
+    plan = null; path = []; updatedAt = 0; ui = {loading:false, error:null, editing:false, settings:false};
     render();
   }
 
@@ -620,7 +789,9 @@
     }
     const data = await response.json();
     const text = (data.content||[]).filter(b=>b.type==="text").map(b=>b.text).join("\n");
-    const clean = text.replace(/```json/g,"").replace(/```/g,"").trim();
+    let clean = text.replace(/```json/g,"").replace(/```/g,"").trim();
+    const s = clean.indexOf('['), e = clean.lastIndexOf(']');
+    if(s>=0 && e>s) clean = clean.slice(s, e+1);
     return JSON.parse(clean);
   }
 
@@ -786,6 +957,86 @@ Respond with ONLY a raw JSON array of exactly ${labels.length} objects in that e
     ui.loading = false; render();
   }
 
+  // Missed some days? Re-plan what's left of the week (today onwards) so the
+  // weekly goal is still reachable, folding in the tasks that were skipped.
+  function weekStatus(week){
+    const t = todayIso();
+    return {
+      missed: week.days.filter(d=> d.date && d.date < t && d.title && !d.done),
+      remaining: week.days.filter(d=> d.date && d.date >= t && !d.done)
+    };
+  }
+  async function replanRestOfWeek(hid, mid, wid){
+    const week = findWeek(hid, mid, wid);
+    const { missed, remaining } = weekStatus(week);
+    if(remaining.length===0) return;
+    const done = week.days.filter(d=>d.done && d.title);
+    ui.loading = true; ui.error = null; render();
+    try{
+      const labels = remaining.map(d=>d.dateLabel);
+      const prompt = `Year goal: "${plan.yearGoal}"
+Weekly goal (${week.label}): "${week.title} — ${week.description}"
+
+Already done this week: ${done.length ? done.map(d=>`"${d.title}"`).join(', ') : 'nothing yet'}.
+Planned earlier this week but missed: ${missed.map(d=>`"${d.title}"`).join(', ')}.
+
+Re-plan the remaining days of this week so the weekly goal is still achieved as far as is realistic — fold in the most important missed work, drop or shrink what matters least, and keep each day doable. The remaining days in order are: ${labels.join(' | ')}.
+
+For each remaining day return a short concrete title (max 8 words, no trailing period) and a 1-sentence description of exactly what to do.
+
+Respond with ONLY a raw JSON array of exactly ${labels.length} objects in that exact order, nothing else, no markdown fences:
+[{"title":"...","description":"..."}, ...]`;
+      const out = await askClaude(prompt, 1200);
+      remaining.forEach((d,i)=>{ d.title = out[i].title; d.description = out[i].description; d.done = false; });
+      await save();
+    }catch(e){ ui.error = "Couldn't re-plan the rest of this week — try again."; }
+    ui.loading = false; render();
+  }
+
+  // ---------------- today ----------------
+  function allDays(){
+    const out = [];
+    plan.halves.forEach(h=> h.months.forEach(m=> m.weeks.forEach(w=> w.days.forEach(d=> out.push({ hid:h.id, mid:m.id, wid:w.id, d })))));
+    return out;
+  }
+  function findTodayEntry(){
+    const t = todayIso();
+    return allDays().find(x=>x.d.date===t) || null;
+  }
+  // Consecutive days ticked off, ending today (or yesterday if today isn't done yet).
+  function currentStreak(){
+    const byDate = {};
+    allDays().forEach(x=>{ byDate[x.d.date] = x.d; });
+    const cursor = new Date();
+    const t = byDate[isoDate(cursor)];
+    if(!(t && t.done)) cursor.setDate(cursor.getDate()-1);
+    let n = 0;
+    while(true){
+      const d = byDate[isoDate(cursor)];
+      if(d && d.done){ n++; cursor.setDate(cursor.getDate()-1); } else break;
+    }
+    return n;
+  }
+  // Jump to today's task, generating any missing levels above it on the way.
+  async function openToday(){
+    if(!plan || ui.loading) return;
+    const e = findTodayEntry();
+    if(!e){ alert("Today is outside this plan's 12-month window."); return; }
+    ui.settings = false; ui.editing = false; ui.error = null;
+    path = [];
+    if(!plan.halves[0].generated){ await generateHalves(); if(!plan.halves[0].generated) return; }
+    const half = findHalf(e.hid);
+    path = [e.hid];
+    if(!half.months[0].generated){ await generateMonths(e.hid); if(!half.months[0].generated) return; }
+    const month = findMonth(e.hid, e.mid);
+    path = [e.hid, e.mid];
+    if(!month.weeks[0].generated){ await generateWeeks(e.hid, e.mid); if(!month.weeks[0].generated) return; }
+    const week = findWeek(e.hid, e.mid, e.wid);
+    path = [e.hid, e.mid, e.wid];
+    if(!week.days[0].title){ await generateDays(e.hid, e.mid, e.wid); if(!week.days[0].title) return; }
+    goTo([e.hid, e.mid, e.wid, e.d.id]);
+  }
+
   // ---------------- navigation ----------------
   function currentDepth(){ return path.length; }
   function currentLevel(){ return LEVELS[currentDepth()]; }
@@ -801,7 +1052,7 @@ Respond with ONLY a raw JSON array of exactly ${labels.length} objects in that e
     if(depth===4) return findWeek(hid,mid,wid).days.find(d=>d.id===path[3]);
   }
 
-  function goTo(newPath){ path = newPath; ui.error=null; ui.editing=false; render(); maybeAutoGenerate(); }
+  function goTo(newPath){ path = newPath; ui.error=null; ui.editing=false; ui.settings=false; render(); maybeAutoGenerate(); }
 
   async function maybeAutoGenerate(){
     const depth = currentDepth();
@@ -840,9 +1091,11 @@ Respond with ONLY a raw JSON array of exactly ${labels.length} objects in that e
       <input id="nameInput" type="text" placeholder="Your name (optional)" />
       <div class="window-label">Plan window: <b>${windowStr}</b></div>
       <button class="primary" id="startBtn">Break it down →</button>
+      <div style="margin-top:14px;text-align:center;"><button class="link-btn" id="restoreBtn">Restore from a backup file</button></div>
     `;
     root.appendChild(wrap);
     wrap.querySelector('#themeBtn').addEventListener('click', toggleTheme);
+    wrap.querySelector('#restoreBtn').addEventListener('click', importBackup);
     const btn = wrap.querySelector('#startBtn');
     const ta = wrap.querySelector('#goalInput');
     const nameInput = wrap.querySelector('#nameInput');
@@ -873,12 +1126,22 @@ Respond with ONLY a raw JSON array of exactly ${labels.length} objects in that e
     bellBtn.addEventListener('click', togglePush);
     const themeBtn = document.createElement('div'); themeBtn.className='theme-toggle'; themeBtn.textContent = theme==='dark'?'☀️':'🌙';
     themeBtn.addEventListener('click', toggleTheme);
-    const resetBtn = document.createElement('button');
-    resetBtn.className='ghost'; resetBtn.textContent='Start over';
-    resetBtn.addEventListener('click', ()=>{ if(confirm('Clear this plan and start a new one?')) resetAll(); });
-    btns.appendChild(bellBtn); btns.appendChild(themeBtn); btns.appendChild(resetBtn);
+    const settingsBtn = document.createElement('div'); settingsBtn.className='theme-toggle';
+    settingsBtn.title = 'Settings & backup';
+    settingsBtn.textContent = '⚙️';
+    settingsBtn.addEventListener('click', ()=>{ ui.settings = !ui.settings; ui.editing=false; render(); });
+    btns.appendChild(bellBtn); btns.appendChild(themeBtn); btns.appendChild(settingsBtn);
     top.appendChild(btns);
     wrap.appendChild(top);
+
+    if(ui.settings){
+      renderSettings(wrap);
+      root.appendChild(wrap);
+      return;
+    }
+
+    const strip = renderTodayStrip();
+    if(strip){ wrap.appendChild(strip); }
 
     wrap.appendChild(renderAperture());
     wrap.appendChild(renderCrumbtrail());
@@ -970,6 +1233,16 @@ Respond with ONLY a raw JSON array of exactly ${labels.length} objects in that e
           prog.innerHTML = `${progress[0]} / ${progress[1]} days done<div class="bar-track"><div class="bar-fill" style="width:${Math.round(100*progress[0]/progress[1])}%"></div></div>`;
           card.appendChild(prog);
         }
+        if(level==='week' && !ui.loading){
+          const ws = weekStatus(node);
+          if(ws.missed.length && ws.remaining.length){
+            const rb = document.createElement('button');
+            rb.className='ghost'; rb.style.marginTop='14px';
+            rb.textContent = `Behind by ${ws.missed.length} day${ws.missed.length>1?'s':''}? Re-plan the rest of this week`;
+            rb.addEventListener('click', ()=>replanRestOfWeek(path[0], path[1], path[2]));
+            card.appendChild(rb);
+          }
+        }
       }
       wrap.appendChild(card);
 
@@ -992,6 +1265,109 @@ Respond with ONLY a raw JSON array of exactly ${labels.length} objects in that e
     }
 
     root.appendChild(wrap);
+  }
+
+  function renderTodayStrip(){
+    const e = findTodayEntry();
+    if(!e) return null;
+    if(path.length===4 && path[3]===e.d.id) return null; // already looking at today
+    const frag = document.createDocumentFragment();
+    const streak = currentStreak();
+    const el = document.createElement('div');
+    el.className = 'today-strip' + (e.d.done ? ' done' : '');
+    const kicker = `Today${streak ? ` · 🔥 ${streak}-day streak` : ''}`;
+    el.innerHTML = `<div class="ts-text"><div class="ts-kicker">${kicker}</div>
+      <div class="ts-title">${e.d.title ? escapeHtml(e.d.title) : '<span style="color:var(--text-dimmer);font-style:italic;">Not planned yet</span>'}</div></div>`;
+    if(e.d.title){
+      const check = document.createElement('div'); check.className = 'ts-check'; check.textContent = '✓';
+      check.title = e.d.done ? 'Mark not done' : 'Mark done';
+      check.addEventListener('click', async (ev)=>{ ev.stopPropagation(); e.d.done = !e.d.done; await save(); render(); });
+      el.appendChild(check);
+    } else {
+      const go = document.createElement('div'); go.className = 'ts-go'; go.textContent = 'Plan today →';
+      el.appendChild(go);
+    }
+    el.addEventListener('click', openToday);
+    frag.appendChild(el);
+
+    const week = findWeek(e.hid, e.mid, e.wid);
+    const ws = weekStatus(week);
+    if(ws.missed.length && ws.remaining.length && !ui.loading){
+      const note = document.createElement('div'); note.className = 'behind-note';
+      note.textContent = `${ws.missed.length} task${ws.missed.length>1?'s':''} missed this week.`;
+      const b = document.createElement('button'); b.className = 'link-btn'; b.textContent = 'Re-plan the rest of the week';
+      b.addEventListener('click', ()=>{ path = [e.hid, e.mid, e.wid]; replanRestOfWeek(e.hid, e.mid, e.wid); });
+      note.appendChild(b);
+      frag.appendChild(note);
+    } else {
+      const gap = document.createElement('div'); gap.className = 'strip-gap';
+      frag.appendChild(gap);
+    }
+    return frag;
+  }
+
+  function renderSettings(wrap){
+    const card = document.createElement('div');
+    card.className = 'node-card';
+    card.style.setProperty('--accent', 'var(--c-week)');
+    card.innerHTML = `<div class="node-kicker">Settings</div><div class="node-title">Reminders & backup</div>`;
+    wrap.appendChild(card);
+
+    const list = document.createElement('div'); list.className = 'settings-list';
+    function row(title, sub, control){
+      const r = document.createElement('div'); r.className = 'set-row';
+      r.innerHTML = `<div class="st-text"><div class="st-title">${title}</div><div class="st-sub">${sub}</div></div>`;
+      if(control) r.appendChild(control);
+      list.appendChild(r);
+      return r;
+    }
+    function switchEl(on, onClick){
+      const s = document.createElement('div'); s.className = 'switch' + (on ? ' on' : '');
+      s.addEventListener('click', onClick);
+      return s;
+    }
+    function btn(label, onClick, extraClass){
+      const b = document.createElement('button'); b.className = 'ghost' + (extraClass ? ' '+extraClass : ''); b.textContent = label;
+      b.addEventListener('click', onClick);
+      return b;
+    }
+
+    row('Morning reminder', "8:00 AM UK time, with today's task in the notification.",
+      switchEl(pushSubscribed, togglePush));
+    row('Evening check-in', "8:00 PM UK time — only if today's task isn't ticked off yet.",
+      switchEl(settings.evening, async ()=>{
+        if(!settings.evening && !pushSubscribed){ alert('Turn on the morning reminder first — it sets up notifications on this phone.'); return; }
+        settings.evening = !settings.evening; await save(); render();
+      }));
+    row('Test notification', 'Sends the morning notification to this phone right now.',
+      btn('Send', async (ev)=>{
+        const b = ev.currentTarget; b.disabled = true; b.textContent = 'Sending…';
+        try{
+          await pushState(); // make sure the server has today's task first
+          const r = await fetch(WORKER_URL + '/push-test', { method:'POST', headers:{ 'Content-Type':'application/json', 'X-App-Secret': APP_SECRET }, body: JSON.stringify({ kind:'morning' }) });
+          const out = await r.json();
+          if(!out.sent) alert('Not sent: ' + (out.reason || ('push service replied ' + out.status)));
+        }catch(e){ alert('Could not reach the server: ' + e.message); }
+        b.disabled = false; b.textContent = 'Send';
+      }));
+
+    const syncText = sync.status==='error' ? '⚠️ Last backup failed — it will retry on your next change.'
+      : sync.lastAt ? `Backed up to your server ${new Date(sync.lastAt).toLocaleString('en-GB',{day:'numeric',month:'short',hour:'2-digit',minute:'2-digit'})}. Restores automatically on a new phone.`
+      : 'Not backed up yet.';
+    row('Cloud backup', syncText, btn('Back up now', async ()=>{ await pushState(); }));
+    row('Backup file', 'Save a copy of your plan to this phone, or load one back.', null).appendChild((()=>{
+      const box = document.createElement('div'); box.style.display='flex'; box.style.gap='8px'; box.style.flexShrink='0';
+      box.appendChild(btn('Export', exportBackup));
+      box.appendChild(btn('Import', importBackup));
+      return box;
+    })());
+    row('Start over', 'Clears this plan here and on your server. Export a backup first if you might want it back.',
+      btn('Start over', ()=>{ if(confirm('Clear this plan and start a new one? This also deletes the cloud backup.')) resetAll(); }, 'danger'));
+
+    wrap.appendChild(list);
+    const back = btn('← Back to my plan', ()=>{ ui.settings=false; render(); });
+    back.style.marginTop = '16px';
+    wrap.appendChild(back);
   }
 
   function sectionLabel(text){ const el = document.createElement('div'); el.className='section-label'; el.textContent = text; return el; }
@@ -1152,9 +1528,24 @@ Respond with ONLY a raw JSON array of exactly ${labels.length} objects in that e
     root.innerHTML = '<div class="intro"><div class="loading-row"><span class="spinner"></span> loading…</div></div>';
     await load();
     await checkPushSubscribed();
+    const wantToday = location.hash === '#today';
+    if(wantToday) history.replaceState(null, '', location.pathname + location.search);
+    if(!plan){
+      // New phone / cleared browser: pull the plan back from the server if there is one.
+      await reconcileWithCloud();
+    } else {
+      reconcileWithCloud().then((replaced)=>{ if(replaced){ render(); } });
+    }
     render();
-    if(plan) maybeAutoGenerate();
+    if(plan){ if(wantToday) openToday(); else maybeAutoGenerate(); }
   })();
+
+  // Tapping a notification while the app is already open.
+  if('serviceWorker' in navigator){
+    navigator.serviceWorker.addEventListener('message', (ev)=>{
+      if(ev.data && ev.data.type === 'open-today' && plan) openToday();
+    });
+  }
 })();
 
 // ---------------- PWA: service worker + install prompt ----------------

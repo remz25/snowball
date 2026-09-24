@@ -1,12 +1,16 @@
 /**
  * Snowball backend — Cloudflare Worker
  *
- * Three jobs:
+ * Jobs:
  *   POST /messages   -> proxies to Anthropic, keeps your API key server-side
  *   POST /subscribe  -> stores a push subscription in KV
  *   DELETE /subscribe-> removes it
- *   scheduled()      -> runs on the Cron Trigger, sends a real Web Push
- *                        notification to the stored subscription
+ *   GET/POST/DELETE /state -> cloud backup of the plan (+ settings) in KV
+ *   POST /push-test  -> sends the morning/evening push right now (for testing)
+ *   scheduled()      -> runs on the Cron Trigger. Cron fires at 07, 08, 19
+ *                        and 20 UTC; the Worker only sends when it is
+ *                        actually 08:00 or 20:00 in London, so daylight
+ *                        saving is handled automatically.
  *
  * Required bindings (Settings -> Variables and Secrets):
  *   ANTHROPIC_API_KEY   (secret)
@@ -20,9 +24,13 @@
  *   SNOWBALL_KV -> create a namespace and bind it under this name
  *
  * Required (Settings -> Triggers -> Cron Triggers):
- *   Add a schedule, e.g. "0 7 * * *" for 8:00 AM in UTC+1 (see SETUP.md -
- *   Cron Triggers run in UTC and do NOT auto-adjust for daylight saving).
+ *   "0 7,8,19,20 * * *" - see TIMEZONE / MORNING_HOUR / EVENING_HOUR below.
  */
+
+const TIMEZONE = "Europe/London";
+const MORNING_HOUR = 8;
+const EVENING_HOUR = 20;
+const MODEL = "claude-sonnet-5";
 
 export default {
   async fetch(request, env) {
@@ -30,7 +38,7 @@ export default {
     const allowedOrigin = env.ALLOWED_ORIGIN || "*";
     const corsHeaders = {
       "Access-Control-Allow-Origin": allowedOrigin,
-      "Access-Control-Allow-Methods": "POST, DELETE, OPTIONS",
+      "Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS",
       "Access-Control-Allow-Headers": "Content-Type, X-App-Secret",
     };
 
@@ -61,6 +69,31 @@ export default {
       return json({ ok: true });
     }
 
+    if (url.pathname === "/state" && request.method === "GET") {
+      const state = await env.SNOWBALL_KV.get("plan-state");
+      return new Response(state || "null", { headers: { ...corsHeaders, "Content-Type": "application/json" } });
+    }
+
+    if (url.pathname === "/state" && request.method === "POST") {
+      let state;
+      try { state = await request.json(); } catch (e) { return json({ error: "Invalid JSON" }, 400); }
+      if (!state || typeof state !== "object" || !state.plan) return json({ error: "Missing plan" }, 400);
+      await env.SNOWBALL_KV.put("plan-state", JSON.stringify(state));
+      return json({ ok: true });
+    }
+
+    if (url.pathname === "/state" && request.method === "DELETE") {
+      await env.SNOWBALL_KV.delete("plan-state");
+      return json({ ok: true });
+    }
+
+    if (url.pathname === "/push-test" && request.method === "POST") {
+      let body = {};
+      try { body = await request.json(); } catch (e) {}
+      const result = await sendPush(env, body.kind === "evening" ? "evening" : "morning", true);
+      return json(result);
+    }
+
     if (url.pathname === "/messages" && request.method === "POST") {
       if (!env.ANTHROPIC_API_KEY) return json({ error: "Server misconfigured: ANTHROPIC_API_KEY not set" }, 500);
 
@@ -68,9 +101,13 @@ export default {
       try { body = await request.json(); } catch (e) { return json({ error: "Invalid JSON body" }, 400); }
       if (!Array.isArray(body.messages)) return json({ error: "Missing messages array" }, 400);
 
+      // Sonnet 5 thinks adaptively by default and thinking counts toward
+      // max_tokens, so keep effort low and add headroom so the JSON answer
+      // never gets cut off.
       const upstreamBody = {
-        model: "claude-sonnet-4-6",
-        max_tokens: Math.min(Number(body.max_tokens) || 1000, 2000),
+        model: MODEL,
+        max_tokens: Math.min(Number(body.max_tokens) || 1000, 2000) + 2000,
+        output_config: { effort: "low" },
         messages: body.messages,
       };
 
@@ -97,16 +134,58 @@ export default {
   },
 
   async scheduled(event, env, ctx) {
-    ctx.waitUntil(sendDailyPush(env));
+    const { hour } = localNow(new Date(event.scheduledTime));
+    if (hour === MORNING_HOUR) ctx.waitUntil(sendPush(env, "morning"));
+    else if (hour === EVENING_HOUR) ctx.waitUntil(sendPush(env, "evening"));
+    // Other firings are the "wrong half" of the DST pair - do nothing.
   },
 };
 
-async function sendDailyPush(env) {
+// Date ("YYYY-MM-DD") and hour in TIMEZONE, whatever the UTC offset is today.
+function localNow(date) {
+  const parts = {};
+  new Intl.DateTimeFormat("en-GB", {
+    timeZone: TIMEZONE, year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", hourCycle: "h23",
+  }).formatToParts(date).forEach((p) => { parts[p.type] = p.value; });
+  return { date: `${parts.year}-${parts.month}-${parts.day}`, hour: Number(parts.hour) };
+}
+
+function findDay(plan, date) {
+  for (const h of plan.halves || [])
+    for (const m of h.months || [])
+      for (const w of m.weeks || [])
+        for (const d of w.days || [])
+          if (d.date === date) return d;
+  return null;
+}
+
+async function buildPayload(env, kind) {
+  let state = null;
+  try { state = JSON.parse(await env.SNOWBALL_KV.get("plan-state")); } catch (e) {}
+  const today = state && state.plan ? findDay(state.plan, localNow(new Date()).date) : null;
+
+  if (kind === "morning") {
+    if (today && today.title) {
+      return { title: "Today: " + today.title, body: today.description || "Open Snowball to get started.", url: "./index.html#today" };
+    }
+    return { title: "Snowball", body: "Open Snowball to plan today's step.", url: "./index.html#today" };
+  }
+
+  // Evening check-in: only if switched on, and only if today's task isn't done yet.
+  const eveningOn = state && state.settings && state.settings.evening;
+  if (!eveningOn || !today || !today.title || today.done) return null;
+  return { title: "Did you do it?", body: today.title + " — tap to tick it off.", url: "./index.html#today" };
+}
+
+async function sendPush(env, kind, force) {
   const subJson = await env.SNOWBALL_KV.get("push-subscription");
-  if (!subJson) return;
+  if (!subJson) return { sent: false, reason: "No push subscription saved - turn on the bell in the app." };
   const subscription = JSON.parse(subJson);
 
-  const payload = { title: "Snowball", body: "Today's goal is ready - open the app to see it." };
+  let payload = await buildPayload(env, kind);
+  if (!payload && force) payload = { title: "Did you do it?", body: "(test) Evening check-in", url: "./index.html#today" };
+  if (!payload) return { sent: false, reason: "Nothing to send (evening check-in off, or today already done)." };
+
   const vapidKeys = { publicKey: env.VAPID_PUBLIC_KEY, privateKey: env.VAPID_PRIVATE_KEY };
   const subject = env.VAPID_SUBJECT || "mailto:you@example.com";
 
@@ -115,8 +194,10 @@ async function sendDailyPush(env) {
     if (res.status === 404 || res.status === 410) {
       await env.SNOWBALL_KV.delete("push-subscription"); // subscription expired/revoked
     }
+    return { sent: res.ok, status: res.status, payload };
   } catch (e) {
     console.error("push failed", e);
+    return { sent: false, reason: String(e) };
   }
 }
 

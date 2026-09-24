@@ -1,4 +1,4 @@
-const CACHE_NAME = 'snowball-shell-v2';
+const CACHE_NAME = 'snowball-shell-v3';
 const SHELL_FILES = [
   './',
   './index.html',
@@ -33,6 +33,23 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
+  // The page itself: network first so app updates show up on the next open,
+  // falling back to the cached copy when offline.
+  if (event.request.mode === 'navigate') {
+    event.respondWith(
+      fetch(event.request)
+        .then((response) => {
+          if (response && response.status === 200) {
+            const copy = response.clone();
+            caches.open(CACHE_NAME).then((cache) => cache.put('./index.html', copy));
+          }
+          return response;
+        })
+        .catch(() => caches.match('./index.html'))
+    );
+    return;
+  }
+
   event.respondWith(
     caches.match(event.request).then((cached) => {
       const network = fetch(event.request)
@@ -58,19 +75,24 @@ self.addEventListener('push', (event) => {
       icon: 'icon-192.png',
       badge: 'icon-192.png',
       tag: 'snowball-daily',
-      renotify: true
+      renotify: true,
+      data: { url: data.url || './index.html#today' }
     })
   );
 });
 
 self.addEventListener('notificationclick', (event) => {
   event.notification.close();
+  const target = (event.notification.data && event.notification.data.url) || './index.html#today';
   event.waitUntil(
     clients.matchAll({ type: 'window', includeUncontrolled: true }).then((list) => {
       for (const client of list) {
-        if ('focus' in client) return client.focus();
+        if ('focus' in client) {
+          client.postMessage({ type: 'open-today' });
+          return client.focus();
+        }
       }
-      if (clients.openWindow) return clients.openWindow('./index.html');
+      if (clients.openWindow) return clients.openWindow(target);
     })
   );
 });
